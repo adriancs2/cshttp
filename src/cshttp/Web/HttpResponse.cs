@@ -292,7 +292,7 @@ namespace cshttp
         /// <summary>
         /// Transmits a file to the browser with automatic MIME type detection, browser caching (ETag, Last-Modified, 304),
         /// and single byte-range support (206/416) when serving static files.
-        /// Returns true if the file exists and was handled; returns false if the file does not exist, is hidden, or its type is unknown.
+        /// Returns true if the file exists and was handled; returns false if the file does not exist, is hidden, its type is unknown, or its name starts with a dot.
         ///
         /// Setting ContentType first allows any file type and keeps the current CacheControl ("private" unless changed).
         /// The file is sent whole, without validators or ranges, when output was already written, the status is not 200,
@@ -324,6 +324,7 @@ namespace cshttp
             }
 
             bool isExplicit = _contentTypeExplicit;
+            if (!isExplicit && fi.Name.StartsWith(".", StringComparison.Ordinal)) return false; // ".env.json" and the like
             string contentType = isExplicit ? _contentType : MimeTypes.Get(fi.Extension);
             if (contentType == null) return false;
 

@@ -67,7 +67,7 @@ namespace cshttp
 
         /// <summary>
         /// Maps "~/x", "/x" or "x" to a physical path under the application root.
-        /// Physical paths throw ArgumentException. HttpException (400) is thrown for control characters, for ".." segments
+        /// Throws HttpException (400) for physical paths (anything with ":"), for control characters, for ".." segments
         /// (even when the result would stay under the root, so "/js/../App_Data/x" cannot reach a private folder)
         /// and for segments ending with a dot or space, which Windows silently strips.
         /// </summary>
@@ -76,7 +76,7 @@ namespace cshttp
             string root = ApplicationPhysicalPath;
             string rootNoSep = root.TrimEnd(Path.DirectorySeparatorChar);
             if (string.IsNullOrEmpty(virtualPath) || virtualPath == "~" || virtualPath == "~/" || virtualPath == "/") return rootNoSep;
-            if (virtualPath.IndexOf(':') >= 0) throw new ArgumentException("'" + virtualPath + "' is a physical path, but a virtual path was expected.");
+            if (virtualPath.IndexOf(':') >= 0) throw new HttpException(400, "'" + virtualPath + "' is a physical path, but a virtual path was expected.");
             string v = virtualPath.Replace('\\', '/');
             if (v.StartsWith("~/", StringComparison.Ordinal)) v = v.Substring(2);
             else if (v.StartsWith("/", StringComparison.Ordinal)) v = v.Substring(1);

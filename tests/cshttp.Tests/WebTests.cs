@@ -524,6 +524,23 @@ namespace cshttp.Tests
                 finally { File.Delete(path); }
             });
 
+            t.Add("response: TransmitFile sends dot files only with an explicit content type", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "cshttp-dot-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string file = Path.Combine(dir, ".env.json");
+                    File.WriteAllText(file, "{}");
+                    MemorySink sink;
+                    A.False(MakeResponse(out sink).TransmitFile(file), "chosen by its URL");
+                    var res = MakeResponse(out sink);
+                    res.ContentType = "application/json";
+                    A.True(res.TransmitFile(file), "chosen by the application");
+                }
+                finally { Directory.Delete(dir, true); }
+            });
+
             t.Add("response: wrong user Content-Length forces close", () =>
             {
                 MemorySink sink;
@@ -589,7 +606,7 @@ namespace cshttp.Tests
                 A.Eq(root.TrimEnd(Path.DirectorySeparatorChar), WebApp.MapPath("~/"));
                 A.Throws<HttpException>(() => WebApp.MapPath("~/../outside"));
                 A.Throws<HttpException>(() => WebApp.MapPath("/a/../../outside"));
-                A.Throws<ArgumentException>(() => WebApp.MapPath("C:\\Windows"));
+                A.Eq(400, A.Throws<HttpException>(() => WebApp.MapPath("C:\\Windows")).GetHttpCode());
                 A.Eq(Path.Combine(root, "a..b", ".well-known"), WebApp.MapPath("./a..b/.well-known"));
                 A.Eq(Path.Combine(root, "css", "site.css"), WebApp.MapPath("css\\site.css"));
                 foreach (string bad in new[] { "/js/../App_Data/config.json", "/js/..\\App_Data\\config.json", "~/a/..", "/a\0b", "/a\nb", "/a./b", "/a /b", "/js/.. /x" })

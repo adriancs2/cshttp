@@ -173,52 +173,6 @@ namespace cshttp.Tests
                     catch (Exception ex) { throw new AssertException("decoder threw " + ex.GetType().Name + " on <" + s + ">"); }
                 }
             });
-
-            t.Add("fuzz: server survives mutated requests without leaking connections", () =>
-            {
-                using (var s = ServerFixture.StartCustom(new ServerOptions { RequestHeadersTimeout = TimeSpan.FromSeconds(2), BodyReadTimeout = TimeSpan.FromSeconds(2) }))
-                {
-                    IPEndPoint ep = s.LocalEndpoints[0];
-                    int failures = 0;
-                    string firstFailure = null;
-                    var threads = new List<Thread>();
-                    for (int w = 0; w < 8; w++)
-                    {
-                        int seed = 1000 + w;
-                        var th = new Thread(() =>
-                        {
-                            var rnd = new Random(seed);
-                            for (int i = 0; i < 40; i++)
-                            {
-                                byte[] input = Mutate(rnd, L(Seeds[rnd.Next(Seeds.Length)]));
-                                try
-                                {
-                                    using (var c = new RawClient(ep, 400))
-                                    {
-                                        c.Send(input);
-                                        try { c.Read(); } catch (IOException) { }
-                                    }
-                                }
-                                catch (Exception ex)
-                                {
-                                    if (ex is IOException || ex is System.Net.Sockets.SocketException) continue;
-                                    Interlocked.Increment(ref failures);
-                                    Interlocked.CompareExchange(ref firstFailure, ex.ToString(), null);
-                                }
-                            }
-                        });
-                        threads.Add(th);
-                        th.Start();
-                    }
-                    foreach (var th in threads) th.Join();
-                    A.Eq(0, failures, firstFailure);
-                    using (var c = new RawClient(ep)) A.Eq("hello", c.Get("/hello").Text, "still serving");
-                    var sw = Stopwatch.StartNew();
-                    while (s.ActiveConnections > 0 && sw.ElapsedMilliseconds < 5000) Thread.Sleep(20);
-                    A.Eq(0, s.ActiveConnections, "all connections released");
-                }
-                WebApp.BeginHosting(null);
-            });
         }
 
         static string Escape(byte[] b)

@@ -184,184 +184,16 @@ namespace cshttp.Tests
         }
     }
 
+    /// <summary>
+    /// Server behaviour that depends on cshttp's own classes and options. What any HTTP server must do
+    /// (framing, smuggling, limits, traversal, slow clients, fuzzing) is tested by the httpsuite project.
+    /// </summary>
     static class ServerTests
     {
         static RawClient Client(int timeoutMs = 5000) { return new RawClient(ServerFixture.Ep, timeoutMs); }
 
         public static void Register(TestList t)
         {
-            t.Add("server: GET basics", () =>
-            {
-                using (var c = Client())
-                {
-                    var r = c.Get("/hello");
-                    A.Eq(200, r.Status);
-                    A.Eq("hello", r.Text);
-                    A.Eq("5", r.Header("Content-Length"));
-                    A.Eq("cshttp-test", r.Header("Server"));
-                    A.True(r.Header("Date") != null, "Date header");
-                    A.Eq(404, c.Get("/nope").Status, "unknown route");
-                }
-            });
-
-            t.Add("server: keep-alive reuses the connection", () =>
-            {
-                using (var c = Client())
-                {
-                    for (int i = 0; i < 20; i++)
-                    {
-                        var r = c.Get("/echo?a=" + i);
-                        A.Eq("GET|/echo|" + i + "||0|0", r.Text, "request " + i);
-                    }
-                    A.Eq(1L, 1L);
-                }
-            });
-
-            t.Add("server: pipelined requests answered in order", () =>
-            {
-                using (var c = Client())
-                {
-                    c.Send("GET /echo?a=1 HTTP/1.1\r\nHost: h\r\n\r\nGET /hello HTTP/1.1\r\nHost: h\r\n\r\nGET /echo?a=3 HTTP/1.1\r\nHost: h\r\n\r\n");
-                    A.Eq("GET|/echo|1||0|0", c.Read().Text);
-                    A.Eq("hello", c.Read().Text);
-                    A.Eq("GET|/echo|3||0|0", c.Read().Text);
-                }
-            });
-
-            t.Add("server: request delivered one byte at a time", () =>
-            {
-                using (var c = Client())
-                {
-                    byte[] req = Bytes.L("POST /bodyecho HTTP/1.1\r\nHost: h\r\nContent-Length: 11\r\n\r\nhello world");
-                    foreach (byte b in req) c.Send(new[] { b });
-                    var r = c.Read();
-                    A.Eq(200, r.Status);
-                    A.Eq("hello world", r.Text);
-                }
-            });
-
-            t.Add("server: Connection close and HTTP/1.0", () =>
-            {
-                using (var c = Client())
-                {
-                    c.Send("GET /hello HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
-                    var r = c.Read();
-                    A.Eq("close", r.Header("Connection"));
-                    A.True(c.WaitForClose(2000), "server closed");
-                }
-                using (var c = Client())
-                {
-                    c.Send("GET /hello HTTP/1.0\r\n\r\n");
-                    A.Eq("hello", c.Read().Text);
-                    A.True(c.WaitForClose(2000), "1.0 closes");
-                }
-                using (var c = Client())
-                {
-                    c.Send("GET /hello HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
-                    A.Eq("keep-alive", c.Read().Header("Connection"));
-                    c.Send("GET /hello HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
-                    A.Eq("hello", c.Read().Text, "second request on 1.0 keep-alive");
-                }
-            });
-
-            t.Add("server: protocol errors answer and close", () =>
-            {
-                ExpectErrorAndClose("GET / HTTP/1.1\r\n\r\n", 400, "missing host");
-                ExpectErrorAndClose("GET / HTTP/1.1\nHost: h\n\n", 400, "bare LF");
-                ExpectErrorAndClose("GET / HTTP/3.0\r\nHost: h\r\n\r\n", 505, "version");
-                ExpectErrorAndClose("GET /" + new string('a', 9000) + " HTTP/1.1\r\nHost: h\r\n\r\n", 414, "long line");
-                ExpectErrorAndClose("GET / HTTP/1.1\r\nHost: h\r\nX: " + new string('a', 40000) + "\r\n\r\n", 431, "big headers");
-                ExpectErrorAndClose("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", 501, "unsupported coding");
-                ExpectErrorAndClose("\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03\r\n\r\n", 400, "TLS hello on plain port");
-                ExpectErrorAndClose("POST /bodyecho HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n", 400, "bad chunk");
-            });
-
-            t.Add("server: smuggling attempt gets one 400 and nothing else", () =>
-            {
-                using (var c = Client())
-                {
-                    c.Send("POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /hello HTTP/1.1\r\nHost: h\r\n\r\n");
-                    var r = c.Read();
-                    A.Eq(400, r.Status);
-                    A.Eq("close", r.Header("Connection"));
-                    A.True(c.WaitForClose(2000), "closed without serving the smuggled request");
-                }
-            });
-
-            t.Add("server: body limit 413", () =>
-            {
-                ExpectErrorAndClose("POST /bodyecho HTTP/1.1\r\nHost: h\r\nContent-Length: 6000000\r\n\r\n", 413, "declared too large");
-                using (var s = ServerFixture.StartCustom(new ServerOptions { MaxRequestBodySize = 100 }))
-                using (var c = new RawClient(s.LocalEndpoints[0]))
-                {
-                    c.Send("POST /bodyecho HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n64\r\n" + new string('a', 100) + "\r\n1\r\nb\r\n0\r\n\r\n");
-                    A.Eq(413, c.Read().Status, "chunked too large");
-                }
-            });
-
-            t.Add("server: Expect 100-continue", () =>
-            {
-                using (var c = Client())
-                {
-                    c.Send("POST /bodyecho HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n");
-                    var interim = c.Read();
-                    A.Eq(100, interim.Status, "interim response");
-                    c.Send("hello");
-                    var r = c.Read();
-                    A.Eq(200, r.Status);
-                    A.Eq("hello", r.Text);
-                }
-            });
-
-            t.Add("server: chunked request body", () =>
-            {
-                using (var c = Client())
-                {
-                    c.Send("POST /bodyecho HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;x=y\r\n world\r\n0\r\nTrailer: t\r\n\r\n");
-                    A.Eq("hello world", c.Read().Text);
-                    A.Eq("hello", c.Get("/hello").Text, "connection still in sync");
-                }
-            });
-
-            t.Add("server: urlencoded form and multipart upload", () =>
-            {
-                using (var c = Client())
-                {
-                    c.Send("POST /echo?a=q HTTP/1.1\r\nHost: h\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\n\r\na=f%20orm");
-                    A.Eq("POST|/echo|q|f orm|0|9", c.Read().Text);
-
-                    byte[] file = new byte[3 * 1024 * 1024];
-                    new Random(7).NextBytes(file);
-                    byte[] body = WebTests.BuildMultipart("----cshttpBoundary", WebTests.Field("note", "n\u00f6te"), WebTests.FilePart("doc", "big.bin", "application/octet-stream", file));
-                    c.Send("POST /upload HTTP/1.1\r\nHost: h\r\nContent-Type: multipart/form-data; boundary=----cshttpBoundary\r\nContent-Length: " + body.Length + "\r\n\r\n");
-                    c.Send(body);
-                    A.Eq("n\u00f6te|doc:big.bin:" + file.Length + ":" + ServerFixture.Sha(file), c.Read().Text);
-                }
-            });
-
-            t.Add("server: malformed multipart gives 400 and keeps the connection", () =>
-            {
-                using (var c = Client())
-                {
-                    string body = "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nnever-terminated";
-                    c.Send("POST /echo HTTP/1.1\r\nHost: h\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: " + body.Length + "\r\n\r\n" + body);
-                    var r = c.Read();
-                    A.Eq(400, r.Status);
-                    A.Eq("hello", c.Get("/hello").Text);
-                }
-            });
-
-            t.Add("server: HEAD sends headers only", () =>
-            {
-                using (var c = Client())
-                {
-                    c.Send("HEAD /hello HTTP/1.1\r\nHost: h\r\n\r\n");
-                    var r = c.Read(true);
-                    A.Eq("5", r.Header("Content-Length"));
-                    A.Eq("hello", c.Get("/hello").Text, "no stray body bytes");
-                }
-            });
-
             t.Add("server: streaming, flush and Hearth EndResponse pattern", () =>
             {
                 using (var c = Client())
@@ -499,26 +331,6 @@ namespace cshttp.Tests
                 }
             });
 
-            t.Add("server: static path traversal attempts", () =>
-            {
-                string[] attacks =
-                {
-                    "/static/../secret.txt", "/static/%2e%2e/secret.txt", "/static/..%2fsecret.txt",
-                    "/static/..%5csecret.txt", "/static/sub/../../secret.txt", "/static/site.css%00.png",
-                    "/static/site.css.", "/static/site.css%20", "/static//site.css", "/static/./site.css",
-                    "/static/%2fetc%2fpasswd", "/static/C:%5cWindows%5cwin.ini", "/static/..%c0%afsecret.txt"
-                };
-                using (var c = Client())
-                {
-                    foreach (string a in attacks)
-                    {
-                        var r = c.Get(a);
-                        A.Eq(404, r.Status, a);
-                        A.NotContains(r.Text, "TOP SECRET", a);
-                    }
-                }
-            });
-
             t.Add("server: private folders cannot be reached through a public one", () =>
             {
                 string dir = Path.Combine(Path.GetTempPath(), "cshttp-priv-" + Guid.NewGuid().ToString("N"));
@@ -640,76 +452,6 @@ namespace cshttp.Tests
                 var sw = Stopwatch.StartNew();
                 while (Volatile.Read(ref ServerFixture.BackgroundCount) == before && sw.ElapsedMilliseconds < 3000) Thread.Sleep(10);
                 A.Eq(before + 1, Volatile.Read(ref ServerFixture.BackgroundCount));
-            });
-
-            t.Add("server: concurrent clients", () =>
-            {
-                int errors = 0;
-                string firstError = null;
-                var threads = new List<Thread>();
-                for (int th = 0; th < 16; th++)
-                {
-                    int id = th;
-                    var thread = new Thread(() =>
-                    {
-                        try
-                        {
-                            using (var c = Client(10000))
-                            {
-                                for (int i = 0; i < 30; i++)
-                                {
-                                    string v = id + "-" + i;
-                                    var r = c.Get("/echo?a=" + v);
-                                    if (r.Text != "GET|/echo|" + v + "||0|0") throw new Exception("wrong body " + r.Text);
-                                }
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            Interlocked.Increment(ref errors);
-                            Interlocked.CompareExchange(ref firstError, ex.Message, null);
-                        }
-                    });
-                    threads.Add(thread);
-                    thread.Start();
-                }
-                foreach (var th in threads) th.Join();
-                A.Eq(0, errors, firstError);
-            });
-
-            t.Add("server: idle keep-alive and first-request timeouts", () =>
-            {
-                using (var s = ServerFixture.StartCustom(new ServerOptions { KeepAliveTimeout = TimeSpan.FromSeconds(1), RequestHeadersTimeout = TimeSpan.FromSeconds(1) }))
-                {
-                    using (var c = new RawClient(s.LocalEndpoints[0]))
-                    {
-                        A.Eq("hello", c.Get("/hello").Text);
-                        var sw = Stopwatch.StartNew();
-                        A.True(c.WaitForClose(4000), "idle connection closed");
-                        A.True(sw.ElapsedMilliseconds >= 700, "not too early: " + sw.ElapsedMilliseconds);
-                    }
-                    using (var c = new RawClient(s.LocalEndpoints[0]))
-                    {
-                        A.True(c.WaitForClose(4000), "silent connection closed");
-                    }
-                }
-            });
-
-            t.Add("server: slowloris headers get 408", () =>
-            {
-                using (var s = ServerFixture.StartCustom(new ServerOptions { RequestHeadersTimeout = TimeSpan.FromSeconds(1) }))
-                using (var c = new RawClient(s.LocalEndpoints[0]))
-                {
-                    var sw = Stopwatch.StartNew();
-                    c.Send("GET /hello HTTP/1.1\r\n");
-                    Thread.Sleep(400);
-                    c.Send("Host: h\r\n");
-                    Thread.Sleep(300);
-                    c.Send("X-Drip: 1\r\n");
-                    var r = c.Read();
-                    A.Eq(408, r.Status);
-                    A.True(sw.ElapsedMilliseconds < 2500, "deadline is for the whole head: " + sw.ElapsedMilliseconds);
-                }
             });
 
             t.Add("server: slow and stalled bodies get 408", () =>
@@ -878,18 +620,6 @@ namespace cshttp.Tests
                     Environment.SetEnvironmentVariable("PORT", origPort);
                 }
             });
-        }
-
-        static void ExpectErrorAndClose(string raw, int status, string what)
-        {
-            using (var c = Client())
-            {
-                c.Send(raw);
-                var r = c.Read();
-                A.Eq(status, r.Status, what);
-                A.Eq("close", r.Header("Connection"), what);
-                A.True(c.WaitForClose(3000), what + ": connection closed");
-            }
         }
 
         static byte[] CreatePfx(string subject)

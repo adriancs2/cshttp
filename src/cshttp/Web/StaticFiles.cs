@@ -125,7 +125,7 @@ namespace cshttp
 
             string root = ResolveRoot(options.PhysicalPath);
             string full = SafeCombine(root, rel);
-            if (full == null || !File.Exists(full)) return NotFound(res, options);
+            if (full == null || HasDotName(rel) || !File.Exists(full)) return NotFound(res, options);
 
             var fi = new FileInfo(full);
             if ((fi.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0) return NotFound(res, options);
@@ -188,6 +188,14 @@ namespace cshttp
 
             res.TransmitFile(full, 0, length); // headers and conditions were handled above
             return true;
+        }
+
+        /// <summary>Dot files and folders (".git", ".env.json") are private by convention; ".well-known" is public (RFC 8615).</summary>
+        static bool HasDotName(string rel)
+        {
+            foreach (string s in rel.Split('/'))
+                if (s.StartsWith(".", StringComparison.Ordinal) && s != ".well-known") return true;
+            return false;
         }
 
         static bool NotFound(HttpResponse res, StaticFileOptions o)
