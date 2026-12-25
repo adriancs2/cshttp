@@ -14,7 +14,7 @@
     <RepositoryType>git</RepositoryType>
     <RepositoryUrl>https://github.com/adriancs2/cshttp.git</RepositoryUrl>
     <PackageTags>cshttp;web server;micro web framework;http-server;webserver;http;embedded-server;net48;csharp</PackageTags>
-    <PackageReleaseNotes>Support both .NET Framework and .NET 8/10+</PackageReleaseNotes>
+    <PackageReleaseNotes>Security: WebApp.MapPath refuses ".." segments; serve public folders with StaticFiles.TryServe. New: HTTPS with WebApp.UseHttps, automatic ports from ASPNETCORE_PORT, HTTP_PLATFORM_PORT, ASPNETCORE_URLS and PORT.</PackageReleaseNotes>
   </PropertyGroup>
   <ItemGroup>
     <None Include="..\..\README.md">

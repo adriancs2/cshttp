@@ -261,7 +261,7 @@ WebApp.Run(80, OnRequest);                            // HTTP on 80 and HTTPS on
 
 ---
 
-## Quick Start (3 Options)
+## Quick Start (4 Options)
 
 ### Option 1: Download the Starter Pack (Recommended)
 Download the pre-configured **[cshttp-starter-pack.zip](https://github.com/adriancs2/cshttp/releases)** from Releases. It includes the pre-compiled dual-runtime DLL and a pre-configured project. Unzip and run!
@@ -277,6 +277,11 @@ Download the pre-configured **[cshttp-starter-pack.zip](https://github.com/adria
 
 ### Option 3: Direct Source Inclusion
 Drop the `Core/`, `Web/`, and `Server/` folders directly into your solution for full debugging control with zero compiled binary dependencies.
+
+### Option 4: NuGet
+```bash
+dotnet add package cshttp
+```
 
 ---
 

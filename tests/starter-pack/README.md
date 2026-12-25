@@ -1,4 +1,4 @@
-﻿# Day 0: Getting Started with cshttp
+# Day 0: Getting Started with cshttp
 
 ![screenshot - hello world](https://adriancs.com/media/2026/10/cshttp-beginner-tutorial-day-0-getting-started-with-cshttp-screenshot01.png)
 
@@ -46,14 +46,10 @@ When you unzip the folder, you will see:
 ```text
 starter-pack/
 ├── lib/
-│   ├── net8.0/               <-- Pre-compiled DLLs for modern .NET
-│   │   ├── cshttp.dll
-│   │   ├── cshttp.web.dll
-│   │   └── cshttp.server.dll
-│   └── net48/                <-- Pre-compiled DLLs for .NET Framework 4.8
-│       ├── cshttp.dll
-│       ├── cshttp.web.dll
-│       └── cshttp.server.dll
+│   ├── net8.0/               <-- Pre-compiled DLL for modern .NET
+│   │   └── cshttp.dll
+│   └── net48/                <-- Pre-compiled DLL for .NET Framework 4.8
+│       └── cshttp.dll
 ├── StarterApp.csproj         <-- Pre-configured project (auto-detects runtime)
 ├── Program.cs                <-- Your application code
 └── README.md
@@ -62,18 +58,16 @@ Everything is pre-wired. Open the folder, press run, and it works immediately.
 
 ---
 
-### Method 2: Manually Include the Pre-Compiled DLLs
+### Method 2: Manually Include the Pre-Compiled DLL
 If you already have an existing C# project:
-1. Grab the compiled DLLs:
-   - **Download** them directly from [GitHub Releases](https://github.com/adriancs2/cshttp/releases).
+1. Grab the compiled DLL:
+   - **Download** it directly from [GitHub Releases](https://github.com/adriancs2/cshttp/releases).
    - *OR* **Compile from source**: Clone the repo from [https://github.com/adriancs2/cshttp](https://github.com/adriancs2/cshttp) and build the solution in `Release` mode.
-2. Copy the 3 DLLs (`cshttp.dll`, `cshttp.web.dll`, `cshttp.server.dll`) into a `lib` folder inside your project.
-3. In your `.csproj` file, add references to them:
+2. Copy `cshttp.dll` for your runtime (`net8.0` or `net48`) into a `lib` folder inside your project.
+3. In your `.csproj` file, add a reference to it:
    ```xml
    <ItemGroup>
      <Reference Include="cshttp"><HintPath>lib\cshttp.dll</HintPath></Reference>
-     <Reference Include="cshttp.web"><HintPath>lib\cshttp.web.dll</HintPath></Reference>
-     <Reference Include="cshttp.server"><HintPath>lib\cshttp.server.dll</HintPath></Reference>
    </ItemGroup>
    ```
 
@@ -82,7 +76,7 @@ If you already have an existing C# project:
 ### Method 3: Directly Include All Source Code
 If you want complete control and want to step through cshttp's source code line by line while debugging:
 1. Clone or download the repository: [https://github.com/adriancs2/cshttp](https://github.com/adriancs2/cshttp).
-2. Either add the 3 source projects (`cshttp`, `cshttp.web`, `cshttp.server`) to your Solution and add project references, or copy the source files directly into your project.
+2. Either add the source project (`src/cshttp`) to your Solution and add a project reference, or copy the source files directly into your project.
 
 ---
 
