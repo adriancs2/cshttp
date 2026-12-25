@@ -104,6 +104,40 @@ namespace cshttp
         /// <summary>Address to bind when starting via WebApp.Run. Defaults to IPAddress.Loopback (localhost).</summary>
         public static IPAddress Address { get; set; } = IPAddress.Loopback;
 
+        /// <summary>
+        /// When true (the default), incoming hosting environment variables (ASPNETCORE_PORT, HTTP_PLATFORM_PORT,
+        /// ASPNETCORE_URLS, PORT) automatically override the local port(s) and bind address passed to WebApp.Run.
+        /// </summary>
+        public static bool UseEnvironmentPort { get; set; } = true;
+
+        static ServerBinding _httpsBinding;
+        static Func<ServerBinding> _https;
+
+        /// <summary>
+        /// Makes Run listen for HTTPS as well. Call it before Run. The PFX file is reloaded when it changes, so renewed
+        /// certificates (Let's Encrypt) need no restart. Relative paths start at the application root.
+        /// Run(new int[0], handler) then listens for HTTPS only.
+        /// </summary>
+        public static void UseHttps(string pfxFile, string password = null, int port = 443)
+        {
+            if (string.IsNullOrEmpty(pfxFile)) throw new ArgumentNullException("pfxFile");
+            ValidatePort(port);
+            _https = () =>
+            {
+                var b = new ServerBinding { Address = Address ?? IPAddress.Loopback, Port = port };
+                b.LoadCertificate(pfxFile, password);
+                return b;
+            };
+        }
+
+        /// <summary>Makes Run listen for HTTPS as well, with a certificate the application loaded itself. Call it before Run.</summary>
+        public static void UseHttps(System.Security.Cryptography.X509Certificates.X509Certificate2 certificate, int port = 443)
+        {
+            if (certificate == null) throw new ArgumentNullException("certificate");
+            ValidatePort(port);
+            _https = () => new ServerBinding { Address = Address ?? IPAddress.Loopback, Port = port, Certificate = certificate };
+        }
+
         /// <summary>Starts the server on WebApp.Port (or WebApp.Ports) and blocks until Ctrl+C.</summary>
         public static void Run(Action handler)
         {
@@ -147,30 +181,148 @@ namespace cshttp
         /// <summary>Starts the server on the specified ports and blocks until Ctrl+C.</summary>
         public static void Run(int[] ports, Action handler)
         {
-            if (ports == null || ports.Length == 0)
+            ServerOptions options = Options;
+            List<ServerBinding> secure = options.Bindings.FindAll(b => b.IsHttps && b != _httpsBinding);
+            if (ports == null || (ports.Length == 0 && _https == null && secure.Count == 0))
                 throw new ArgumentException("At least one port must be specified.", "ports");
             if (handler == null) throw new ArgumentNullException("handler");
 
-            ServerOptions options = Options;
             if (string.IsNullOrEmpty(options.ContentRoot))
             {
                 options.ContentRoot = AppDomain.CurrentDomain.BaseDirectory;
             }
 
-            options.Bindings.Clear();
             IPAddress bindAddr = Address ?? IPAddress.Loopback;
-            string hostDisplay = bindAddr.Equals(IPAddress.Any) || bindAddr.Equals(IPAddress.IPv6Any) ? "*" : "localhost";
-            var urls = new List<string>();
-            for (int i = 0; i < ports.Length; i++)
+            int[] effectivePorts = ports;
+
+            int envPort;
+            IPAddress envAddr;
+            bool trustLoopback;
+            if (UseEnvironmentPort && TryResolveEnvironmentBinding(out envPort, out envAddr, out trustLoopback))
             {
-                ValidatePort(ports[i]);
-                options.ListenHttp(bindAddr, ports[i]);
-                urls.Add("http://" + hostDisplay + ":" + ports[i] + "/");
+                effectivePorts = new int[] { envPort };
+                _port = envPort;
+                _ports = effectivePorts;
+                if (envAddr != null) bindAddr = envAddr;
+                if (trustLoopback)
+                {
+                    if (!options.TrustedProxies.Contains(IPAddress.Loopback))
+                        options.TrustedProxies.Add(IPAddress.Loopback);
+                    if (!options.TrustedProxies.Contains(IPAddress.IPv6Loopback))
+                        options.TrustedProxies.Add(IPAddress.IPv6Loopback);
+                }
             }
 
-            Console.WriteLine("Server running at " + string.Join(", ", urls.ToArray()) + " (Press Ctrl+C to stop)");
+            options.Bindings.Clear();
+            for (int i = 0; i < effectivePorts.Length; i++)
+            {
+                ValidatePort(effectivePorts[i]);
+                options.ListenHttp(bindAddr, effectivePorts[i]);
+            }
+            options.Bindings.AddRange(secure);
+            if (_https != null)
+            {
+                _httpsBinding = _https();
+                options.Bindings.Add(_httpsBinding);
+            }
 
-            new HttpServer(options).Run(ctx => handler());
+            var server = new HttpServer(options);
+            server.Run(ctx => handler(), () =>
+            {
+                // Endpoints are in binding order and hold the real port, also when port 0 was requested.
+                _port = server.LocalEndpoints[0].Port;
+                var urls = new List<string>();
+                for (int i = 0; i < options.Bindings.Count; i++)
+                {
+                    ServerBinding b = options.Bindings[i];
+                    bool any = b.Address.Equals(IPAddress.Any) || b.Address.Equals(IPAddress.IPv6Any);
+                    urls.Add((b.IsHttps ? "https://" : "http://") + (any ? "*" : "localhost") + ":" + server.LocalEndpoints[i].Port + "/");
+                }
+                Console.WriteLine("Server running at " + string.Join(", ", urls.ToArray()) + " (Press Ctrl+C to stop)");
+            });
+        }
+
+        /// <summary>
+        /// Inspects incoming hosting environment variables (ASPNETCORE_PORT, HTTP_PLATFORM_PORT, ASPNETCORE_URLS, PORT).
+        /// Returns true when a valid host-assigned port is detected, so incoming environment variables win over local ports.
+        /// </summary>
+        public static bool TryResolveEnvironmentBinding(out int port, out IPAddress bindAddress, out bool trustLoopbackProxy)
+        {
+            port = 0;
+            bindAddress = null;
+            trustLoopbackProxy = false;
+
+            // 1. IIS AspNetCoreModuleV2 (SmarterASP.NET, MonsterASP, Windows IIS OutOfProcess)
+            if (TryParseEnvPort(Environment.GetEnvironmentVariable("ASPNETCORE_PORT"), out port))
+            {
+                bindAddress = IPAddress.Loopback;
+                trustLoopbackProxy = true;
+                return true;
+            }
+
+            // 2. IIS HttpPlatformHandler / Azure App Service (Windows)
+            if (TryParseEnvPort(Environment.GetEnvironmentVariable("HTTP_PLATFORM_PORT"), out port))
+            {
+                bindAddress = IPAddress.Loopback;
+                trustLoopbackProxy = true;
+                return true;
+            }
+
+            // 3. ASPNETCORE_URLS (e.g. "http://127.0.0.1:5000" or "http://+:8080;https://+:8443")
+            string urls = Environment.GetEnvironmentVariable("ASPNETCORE_URLS");
+            if (!string.IsNullOrEmpty(urls))
+            {
+                string[] parts = urls.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    string item = parts[i].Trim();
+                    if (!item.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) continue;
+                    string hostPort = item.Substring(7);
+                    int slash = hostPort.IndexOf('/');
+                    if (slash >= 0) hostPort = hostPort.Substring(0, slash);
+                    int colon = hostPort.LastIndexOf(':');
+                    if (colon <= 0 || colon == hostPort.Length - 1) continue;
+                    string hostPart = hostPort.Substring(0, colon).Trim();
+                    string portPart = hostPort.Substring(colon + 1).Trim();
+                    if (TryParseEnvPort(portPart, out port))
+                    {
+                        if (hostPart == "*" || hostPart == "+" || hostPart == "0.0.0.0" || hostPart == "[::]")
+                            bindAddress = IPAddress.Any;
+                        else if (string.Equals(hostPart, "localhost", StringComparison.OrdinalIgnoreCase) || hostPart == "127.0.0.1" || hostPart == "[::1]")
+                            bindAddress = IPAddress.Loopback;
+                        else
+                        {
+                            IPAddress parsed;
+                            bindAddress = IPAddress.TryParse(hostPart, out parsed) ? parsed : IPAddress.Loopback;
+                        }
+                        trustLoopbackProxy = true;
+                        return true;
+                    }
+                }
+            }
+
+            // 4. Container & Cloud PaaS (Render, Railway, Fly.io, Google Cloud Run, Heroku, Azure Linux)
+            if (TryParseEnvPort(Environment.GetEnvironmentVariable("PORT"), out port))
+            {
+                bindAddress = IPAddress.Any;
+                trustLoopbackProxy = true;
+                return true;
+            }
+
+            return false;
+        }
+
+        static bool TryParseEnvPort(string value, out int port)
+        {
+            port = 0;
+            if (string.IsNullOrEmpty(value)) return false;
+            int p;
+            if (int.TryParse(value.Trim(), out p) && p > 0 && p <= 65535)
+            {
+                port = p;
+                return true;
+            }
+            return false;
         }
 
         static void ValidatePort(int port)

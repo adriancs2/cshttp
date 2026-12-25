@@ -27,7 +27,8 @@ namespace cshttp
         readonly List<IPEndPoint> _endpoints = new List<IPEndPoint>();
         readonly ConcurrentDictionary<Connection, bool> _connections = new ConcurrentDictionary<Connection, bool>();
         readonly ManualResetEventSlim _stopped = new ManualResetEventSlim(false);
-        Timer _idleTimer;
+        Timer _idleTimer, _tlsTimer;
+        string _lastTlsError;
         Action<HttpContext> _handler;
         volatile bool _stopping;
         int _started, _stopCalled;
@@ -90,13 +91,18 @@ namespace cshttp
             }
 
             _idleTimer = new Timer(SweepIdleConnections, null, 200, 200);
+            if (_o.TlsReloadInterval > TimeSpan.Zero && _o.Bindings.Exists(b => b.CertificateFile != null))
+                _tlsTimer = new Timer(ReloadCertificates, null, _o.TlsReloadInterval, _o.TlsReloadInterval);
             foreach (Thread t in _acceptThreads) t.Start();
         }
 
         /// <summary>Starts the server and blocks until Ctrl+C, process exit or Stop().</summary>
-        public void Run(Action<HttpContext> handler)
+        public void Run(Action<HttpContext> handler) { Run(handler, null); }
+
+        internal void Run(Action<HttpContext> handler, Action onStarted)
         {
             Start(handler);
+            if (onStarted != null) onStarted();
             ConsoleCancelEventHandler onCancel = (s, e) => { e.Cancel = true; ThreadPool.QueueUserWorkItem(_ => Stop()); };
             EventHandler onExit = (s, e) => Stop();
             try { Console.CancelKeyPress += onCancel; } catch { }
@@ -121,6 +127,7 @@ namespace cshttp
             if (Interlocked.Exchange(ref _stopCalled, 1) == 1) { _stopped.Wait(); return; }
             _stopping = true;
             try { if (_idleTimer != null) _idleTimer.Dispose(); } catch { }
+            try { if (_tlsTimer != null) _tlsTimer.Dispose(); } catch { }
             foreach (Socket s in _listeners) SafeClose(s);
             DateTime deadline = DateTime.UtcNow + _o.ShutdownTimeout;
             while (true)
@@ -184,6 +191,34 @@ namespace cshttp
             }
         }
 
+        /// <summary>Switches to renewed PFX files (Let's Encrypt) without a restart. A file that cannot be used leaves the old certificate active.</summary>
+        void ReloadCertificates(object state)
+        {
+            foreach (ServerBinding b in _o.Bindings)
+            {
+                if (_stopping) return;
+                if (b.CertificateFile == null) continue;
+                try
+                {
+                    if (b.ReloadCertificate()) LogMessage("Reloaded the TLS certificate for " + b);
+                    _lastTlsError = null;
+                }
+                catch (Exception ex)
+                {
+                    string message = "Could not reload the TLS certificate for " + b + ", still using the old one: " + ex.Message;
+                    if (message == _lastTlsError) continue; // report each problem once, not on every check
+                    _lastTlsError = message;
+                    if (_o.Log != null) LogMessage(message);
+                    else WriteConsoleError(message);
+                }
+            }
+        }
+
+        static void WriteConsoleError(string message)
+        {
+            try { Console.Error.WriteLine("[cshttp] " + message); } catch { }
+        }
+
         internal void Remove(Connection c)
         {
             bool ignored;
@@ -213,7 +248,10 @@ namespace cshttp
             {
                 try { h(context, ex); } catch { }
             }
-            LogMessage("Unhandled exception for " + context.Request.HttpMethod + " " + context.Request.RawUrl + ": " + ex);
+            string message = "Unhandled exception for " + context.Request.HttpMethod + " " + context.Request.RawUrl + ": " + ex;
+            // Never lose an error silently: use the console when the application set no handler.
+            if (h == null && _o.Log == null) WriteConsoleError(message);
+            else LogMessage(message);
         }
 
         static void EnsureThreadPoolMinThreads()

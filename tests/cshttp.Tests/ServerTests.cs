@@ -519,6 +519,119 @@ namespace cshttp.Tests
                 }
             });
 
+            t.Add("server: private folders cannot be reached through a public one", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "cshttp-priv-" + Guid.NewGuid().ToString("N"));
+                string oldRoot = WebApp.ApplicationPhysicalPath;
+                Directory.CreateDirectory(Path.Combine(dir, "js"));
+                Directory.CreateDirectory(Path.Combine(dir, "App_Data"));
+                File.WriteAllText(Path.Combine(dir, "js", "site.js"), "ok");
+                File.WriteAllText(Path.Combine(dir, "App_Data", "config.json"), "TOP SECRET");
+                try
+                {
+                    Action<HttpContext>[] routers =
+                    {
+                        ctx => { if (!StaticFiles.TryServe("/js/", "js")) ctx.Response.StatusCode = 404; },
+                        // The pattern older documentation showed: only MapPath stands in the way.
+                        ctx =>
+                        {
+                            string p = ctx.Request.Path;
+                            if (!p.StartsWith("/js/") || !ctx.Response.TransmitFile(WebApp.MapPath(p))) ctx.Response.StatusCode = 404;
+                        }
+                    };
+                    foreach (Action<HttpContext> router in routers)
+                        using (var s = ServerFixture.StartCustom(new ServerOptions { ContentRoot = dir }, router))
+                        using (var c = new RawClient(s.LocalEndpoints[0]))
+                        {
+                            A.Eq("ok", c.Get("/js/site.js").Text);
+                            foreach (string up in new[] { "..%2f", "%2e%2e/", "../", "..%5c", "%2e%2e%5c", "..%20/", "%2f..%2f" })
+                            {
+                                var r = c.Get("/js/" + up + "app_data/config.json");
+                                A.True(r.Status == 404 || r.Status == 400, up + " gave " + r.Status);
+                                A.NotContains(r.Text, "TOP SECRET", up);
+                            }
+                        }
+                }
+                finally
+                {
+                    WebApp.SetApplicationPhysicalPath(oldRoot);
+                    WebApp.BeginHosting(null);
+                    Directory.Delete(dir, true);
+                }
+            });
+
+            t.Add("server: TransmitFile with an explicit content type", () =>
+            {
+                string file = Path.Combine(Path.GetTempPath(), "cshttp-tf-" + Guid.NewGuid().ToString("N") + ".dat");
+                File.WriteAllText(file, "0123456789");
+                try
+                {
+                    using (var s = ServerFixture.StartCustom(new ServerOptions(), ctx =>
+                    {
+                        HttpResponse res = ctx.Response;
+                        string p = ctx.Request.Path;
+                        if (p == "/unknown") { res.Write(res.TransmitFile(file).ToString()); return; }
+                        if (p == "/error") res.StatusCode = 503;
+                        if (p == "/own") res.SetHeader("ETag", "\"mine\"");
+                        res.ContentType = "application/pdf";
+                        if (p == "/length") { res.BufferOutput = false; res.AppendHeader("Content-Length", "10"); }
+                        res.TransmitFile(file);
+                    }))
+                    using (var c = new RawClient(s.LocalEndpoints[0]))
+                    {
+                        A.Eq("False", c.Get("/unknown").Text);
+                        var r = c.Get("/");
+                        A.Eq("0123456789", r.Text);
+                        A.Eq("application/pdf", r.Header("Content-Type"));
+                        A.Eq("private", r.Header("Cache-Control"));
+                        string etag = r.Header("ETag");
+                        A.True(etag != null, "ETag");
+                        A.Eq(304, c.Get("/", "If-None-Match: " + etag + "\r\n").Status);
+                        r = c.Get("/", "Range: bytes=2-4\r\n");
+                        A.Eq(206, r.Status);
+                        A.Eq("234", r.Text);
+                        c.Send("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n");
+                        A.Eq("0123456789", c.Read().Text, "POST result");
+                        r = c.Get("/error", "Range: bytes=2-4\r\nIf-None-Match: " + etag + "\r\n");
+                        A.Eq(503, r.Status);
+                        A.Eq("0123456789", r.Text);
+                        r = c.Get("/own", "Range: bytes=2-4\r\n");
+                        A.Eq(200, r.Status);
+                        A.Eq(1, r.HeaderCount("ETag"));
+                        r = c.Get("/length", "Range: bytes=2-4\r\n");
+                        A.Eq(200, r.Status, "own Content-Length");
+                        A.Eq("0123456789", r.Text);
+                        A.Eq("0123456789", c.Get("/").Text, "connection still in sync");
+                    }
+                }
+                finally { WebApp.BeginHosting(null); File.Delete(file); }
+            });
+
+            t.Add("server: 500 errors go to Console.Error unless handled", () =>
+            {
+                TextWriter old = Console.Error;
+                var captured = new StringWriter();
+                Console.SetError(TextWriter.Synchronized(captured));
+                try
+                {
+                    using (var s = ServerFixture.StartCustom(new ServerOptions()))
+                    using (var c = new RawClient(s.LocalEndpoints[0]))
+                    {
+                        A.Eq(400, c.Get("/throw400").Status);
+                        A.Eq("", captured.ToString(), "client errors are not reported");
+                        A.Eq(500, c.Get("/throw").Status);
+                        A.Contains(captured.ToString(), "GET /throw: System.InvalidOperationException: boom");
+                    }
+                    captured.GetStringBuilder().Clear();
+                    int seen = 0;
+                    using (var s = ServerFixture.StartCustom(new ServerOptions { OnUnhandledException = (ctx, ex) => Interlocked.Increment(ref seen) }))
+                    using (var c = new RawClient(s.LocalEndpoints[0])) c.Get("/throw");
+                    A.Eq(1, seen);
+                    A.Eq("", captured.ToString());
+                }
+                finally { Console.SetError(old); WebApp.BeginHosting(null); }
+            });
+
             t.Add("server: background work", () =>
             {
                 WebApp.BeginHosting(null);
@@ -679,6 +792,92 @@ namespace cshttp.Tests
                 }
                 finally { s.Stop(); WebApp.BeginHosting(null); }
             });
+
+            t.Add("server: a renewed PFX file is used without a restart, a broken one is not", () =>
+            {
+                string pfx = Path.Combine(Path.GetTempPath(), "cshttp-" + Guid.NewGuid().ToString("N") + ".pfx");
+                TextWriter old = Console.Error;
+                var captured = new StringWriter();
+                Console.SetError(TextWriter.Synchronized(captured));
+                File.WriteAllBytes(pfx, CreatePfx("CN=first"));
+                var o = new ServerOptions { TlsReloadInterval = TimeSpan.FromMilliseconds(50) };
+                o.ListenHttps(IPAddress.Loopback, 0, pfx, "test");
+                var s = new HttpServer(o);
+                s.Start(ServerFixture.Handler);
+                try
+                {
+                    A.Eq("CN=first", ServerCertificate(s.LocalEndpoints[0]));
+                    File.WriteAllText(pfx, "not a certificate");
+                    Thread.Sleep(400);
+                    A.Eq("CN=first", ServerCertificate(s.LocalEndpoints[0]), "old certificate stays");
+                    A.Contains(captured.ToString(), "Could not reload the TLS certificate");
+                    File.WriteAllBytes(pfx, CreatePfx("CN=second"));
+                    var sw = Stopwatch.StartNew();
+                    string cn;
+                    do { Thread.Sleep(50); cn = ServerCertificate(s.LocalEndpoints[0]); } while (cn != "CN=second" && sw.ElapsedMilliseconds < 5000);
+                    A.Eq("CN=second", cn);
+                }
+                finally { Console.SetError(old); s.Stop(); WebApp.BeginHosting(null); File.Delete(pfx); }
+            });
+
+            t.Add("server: WebApp environment port auto-detection (ASPNETCORE_PORT, HTTP_PLATFORM_PORT, ASPNETCORE_URLS, PORT)", () =>
+            {
+                string origAnp = Environment.GetEnvironmentVariable("ASPNETCORE_PORT");
+                string origHpp = Environment.GetEnvironmentVariable("HTTP_PLATFORM_PORT");
+                string origUrls = Environment.GetEnvironmentVariable("ASPNETCORE_URLS");
+                string origPort = Environment.GetEnvironmentVariable("PORT");
+                try
+                {
+                    Environment.SetEnvironmentVariable("ASPNETCORE_PORT", null);
+                    Environment.SetEnvironmentVariable("HTTP_PLATFORM_PORT", null);
+                    Environment.SetEnvironmentVariable("ASPNETCORE_URLS", null);
+                    Environment.SetEnvironmentVariable("PORT", null);
+
+                    int port;
+                    IPAddress addr;
+                    bool trust;
+
+                    A.False(WebApp.TryResolveEnvironmentBinding(out port, out addr, out trust), "no env vars set");
+
+                    // 1. PORT (Container / PaaS -> IPAddress.Any)
+                    Environment.SetEnvironmentVariable("PORT", "9090");
+                    A.True(WebApp.TryResolveEnvironmentBinding(out port, out addr, out trust), "PORT resolved");
+                    A.Eq(9090, port);
+                    A.Eq(IPAddress.Any, addr);
+                    A.True(trust, "PORT trusts loopback");
+
+                    // 2. ASPNETCORE_URLS wins over PORT
+                    Environment.SetEnvironmentVariable("ASPNETCORE_URLS", "http://127.0.0.1:5123/");
+                    A.True(WebApp.TryResolveEnvironmentBinding(out port, out addr, out trust), "ASPNETCORE_URLS loopback");
+                    A.Eq(5123, port);
+                    A.Eq(IPAddress.Loopback, addr);
+
+                    Environment.SetEnvironmentVariable("ASPNETCORE_URLS", "http://+:5124;https://+:5125");
+                    A.True(WebApp.TryResolveEnvironmentBinding(out port, out addr, out trust), "ASPNETCORE_URLS wildcard");
+                    A.Eq(5124, port);
+                    A.Eq(IPAddress.Any, addr);
+
+                    // 3. HTTP_PLATFORM_PORT wins over ASPNETCORE_URLS
+                    Environment.SetEnvironmentVariable("HTTP_PLATFORM_PORT", "49152");
+                    A.True(WebApp.TryResolveEnvironmentBinding(out port, out addr, out trust), "HTTP_PLATFORM_PORT resolved");
+                    A.Eq(49152, port);
+                    A.Eq(IPAddress.Loopback, addr);
+
+                    // 4. ASPNETCORE_PORT (IIS AspNetCoreModuleV2 / SmarterASP.NET) wins over all
+                    Environment.SetEnvironmentVariable("ASPNETCORE_PORT", "54321");
+                    A.True(WebApp.TryResolveEnvironmentBinding(out port, out addr, out trust), "ASPNETCORE_PORT resolved");
+                    A.Eq(54321, port);
+                    A.Eq(IPAddress.Loopback, addr);
+                    A.True(trust, "ASPNETCORE_PORT trusts loopback");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("ASPNETCORE_PORT", origAnp);
+                    Environment.SetEnvironmentVariable("HTTP_PLATFORM_PORT", origHpp);
+                    Environment.SetEnvironmentVariable("ASPNETCORE_URLS", origUrls);
+                    Environment.SetEnvironmentVariable("PORT", origPort);
+                }
+            });
         }
 
         static void ExpectErrorAndClose(string raw, int status, string what)
@@ -693,19 +892,36 @@ namespace cshttp.Tests
             }
         }
 
-        static X509Certificate2 CreateCertificate()
+        static byte[] CreatePfx(string subject)
         {
             using (RSA rsa = RSA.Create(2048))
             {
-                var req = new CertificateRequest("CN=localhost", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                var req = new CertificateRequest(subject, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
                 using (X509Certificate2 temp = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1)))
-                {
-                    byte[] pfx = temp.Export(X509ContentType.Pfx, "test");
+                    return temp.Export(X509ContentType.Pfx, "test");
+            }
+        }
+
+        static X509Certificate2 CreateCertificate()
+        {
+            byte[] pfx = CreatePfx("CN=localhost");
 #if NET9_0_OR_GREATER
-                    return X509CertificateLoader.LoadPkcs12(pfx, "test");
+            return X509CertificateLoader.LoadPkcs12(pfx, "test");
 #else
-                    return new X509Certificate2(pfx, "test");
+            return new X509Certificate2(pfx, "test");
 #endif
+        }
+
+        /// <summary>Subject of the certificate a new TLS connection gets.</summary>
+        static string ServerCertificate(IPEndPoint ep)
+        {
+            using (var tcp = new TcpClient())
+            {
+                tcp.Connect(ep);
+                using (var ssl = new SslStream(tcp.GetStream(), false, (a, b, ch, e) => true))
+                {
+                    ssl.AuthenticateAsClient("localhost");
+                    return ssl.RemoteCertificate.Subject;
                 }
             }
         }

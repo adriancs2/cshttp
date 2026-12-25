@@ -60,16 +60,10 @@ namespace HearthFileManager
 
             string path = Request.Path.ToLower();
 
-            // static files
-            if (path.StartsWith("/css/") || path.StartsWith("/js/") || path.StartsWith("/assets/"))
-            {
-                string filePath = WebApp.MapPath(path);
-                if (!Response.TransmitFile(filePath))
-                {
-                    Response.StatusCode = 404;
-                }
-                return;
-            }
+            // static files: each folder is served on its own, so "/js/../App_Data/config.json" is a 404
+            if (StaticFiles.TryServe("/css/", "css")) return;
+            if (StaticFiles.TryServe("/js/", "js")) return;
+            if (StaticFiles.TryServe("/assets/", "assets")) return;
 
             AppSession.TryRestoreFromCookie();
 

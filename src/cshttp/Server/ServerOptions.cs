@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
@@ -12,6 +13,30 @@ namespace cshttp
         public IPAddress Address { get; set; }
         public int Port { get; set; }
         public X509Certificate2 Certificate { get; set; }
+
+        /// <summary>PFX file the certificate came from, or null. The server reloads it when it changes.</summary>
+        public string CertificateFile { get; private set; }
+
+        string _password;
+        byte[] _loaded;
+
+        /// <summary>Loads the PFX file. Returns false when its content has not changed since the last successful load.</summary>
+        internal bool LoadCertificate(string pfxFile, string password)
+        {
+            string file = Path.IsPathRooted(pfxFile) ? pfxFile : Path.Combine(WebApp.ApplicationPhysicalPath, pfxFile);
+            byte[] data = File.ReadAllBytes(file);
+            if (_loaded != null && Convert.ToBase64String(data) == Convert.ToBase64String(_loaded)) return false;
+            var cert = new X509Certificate2(data, password);
+            if (!cert.HasPrivateKey) throw new InvalidOperationException("The PFX file does not contain a private key.");
+            Certificate = cert;
+            CertificateFile = file;
+            _password = password;
+            _loaded = data;
+            return true;
+        }
+
+        internal bool ReloadCertificate() { return LoadCertificate(CertificateFile, _password); }
+
         public bool IsHttps { get { return Certificate != null; } }
 
         public override string ToString() { return (IsHttps ? "https://" : "http://") + Address + ":" + Port; }
@@ -54,6 +79,9 @@ namespace cshttp
 
         public TimeSpan TlsHandshakeTimeout { get; set; }
 
+        /// <summary>How often PFX files are checked for a renewed certificate. Zero = never. Default 10 minutes.</summary>
+        public TimeSpan TlsReloadInterval { get; set; }
+
         /// <summary>Time Stop() waits for running requests and background work.</summary>
         public TimeSpan ShutdownTimeout { get; set; }
 
@@ -72,7 +100,10 @@ namespace cshttp
         /// <summary>Include exception details in 500 pages. Use only during development.</summary>
         public bool DetailedErrors { get; set; }
 
-        /// <summary>Called for unhandled handler exceptions (in addition to the 500 page).</summary>
+        /// <summary>
+        /// Called for unhandled handler exceptions (in addition to the 500 page).
+        /// When this and Log are both null, those errors are written to Console.Error.
+        /// </summary>
         public Action<HttpContext, Exception> OnUnhandledException { get; set; }
 
         /// <summary>Diagnostic messages from the server (accept errors, connection errors).</summary>
@@ -93,6 +124,7 @@ namespace cshttp
             MinDataRateGracePeriod = TimeSpan.FromSeconds(5);
             SendTimeout = TimeSpan.FromSeconds(60);
             TlsHandshakeTimeout = TimeSpan.FromSeconds(10);
+            TlsReloadInterval = TimeSpan.FromMinutes(10);
             ShutdownTimeout = TimeSpan.FromSeconds(30);
             SslProtocols = SslProtocols.None;
         }
@@ -111,6 +143,16 @@ namespace cshttp
         {
             if (certificate == null) throw new ArgumentNullException("certificate");
             Bindings.Add(new ServerBinding { Address = address, Port = port, Certificate = certificate });
+            return this;
+        }
+
+        /// <summary>HTTPS with a PFX file, which is reloaded when it changes. Relative paths start at the application root.</summary>
+        public ServerOptions ListenHttps(IPAddress address, int port, string pfxFile, string password)
+        {
+            if (string.IsNullOrEmpty(pfxFile)) throw new ArgumentNullException("pfxFile");
+            var binding = new ServerBinding { Address = address, Port = port };
+            binding.LoadCertificate(pfxFile, password);
+            Bindings.Add(binding);
             return this;
         }
     }

@@ -188,25 +188,33 @@ Stream static files, images, PDFs, and downloads directly from disk with zero me
 Response.ContentType = "image/png";
 Response.TransmitFile(WebApp.MapPath("~/assets/logo.png"));
 ```
+`TransmitFile` sends exactly the file you name. When the path comes from the URL, serve the folder instead; nothing outside it can be reached:
+```csharp
+if (StaticFiles.TryServe("/assets/", "assets")) return;
+```
 
 ### 10. File Uploads (`Request.Files`)
 Built-in multipart parser handles single or multiple files without third-party dependencies:
 ```csharp
+// FileName comes from the client: check its extension, but never use it as a disk path.
+static void SaveImage(HttpPostedFile file)
+{
+    string ext = Path.GetExtension(file.FileName).ToLowerInvariant();
+    if (ext != ".png" && ext != ".jpg") throw new HttpException(400, "Only .png and .jpg files are allowed.");
+    string folder = WebApp.MapPath("~/App_Data/uploads");
+    Directory.CreateDirectory(folder);
+    file.SaveAs(Path.Combine(folder, Guid.NewGuid().ToString("N") + ext));
+}
+
 // 1. Single file by input name:
 HttpPostedFile avatar = Request.Files["avatar"];
-avatar?.SaveAs(WebApp.MapPath("~/uploads/" + avatar.FileName));
+if (avatar != null) SaveImage(avatar);
 
 // 2. Multiple files from one input (<input type="file" name="photos" multiple />):
-foreach (HttpPostedFile photo in Request.Files.GetMultiple("photos"))
-{
-    photo.SaveAs(WebApp.MapPath("~/uploads/" + photo.FileName));
-}
+foreach (HttpPostedFile photo in Request.Files.GetMultiple("photos")) SaveImage(photo);
 
 // 3. Or loop through all uploaded files:
-for (int i = 0; i < Request.Files.Count; i++)
-{
-    Request.Files[i].SaveAs(WebApp.MapPath("~/uploads/" + Request.Files[i].FileName));
-}
+for (int i = 0; i < Request.Files.Count; i++) SaveImage(Request.Files[i]);
 ```
 
 ### 11. Redirection (`Response.Redirect`)
@@ -217,7 +225,7 @@ Response.RedirectPermanent("/new-page");
 ```
 
 ### 12. Virtual Path Resolution (`WebApp.MapPath`)
-Safely resolve virtual web paths (`~/`, `/`) to physical disk paths under the application root (with built-in path-traversal protection):
+Safely resolve virtual web paths (`~/`, `/`) to physical disk paths under the application root. Paths containing `..` are refused. `MapPath` does not know which of your folders are private, so serve URL paths with `StaticFiles.TryServe`:
 ```csharp
 string rootFolder = WebApp.MapPath("~/");
 string dbFile     = WebApp.MapPath("~/App_Data/app.db");
@@ -241,6 +249,14 @@ string safeHtml = WebApp.HtmlEncode(untrustedInput);
 string safeAttr = WebApp.HtmlAttributeEncode(untrustedAttr);
 string safeUrl  = WebApp.UrlEncode("search query");
 string safeJs   = WebApp.JavaScriptStringEncode(untrustedJs);
+```
+
+### 15. HTTPS (`WebApp.UseHttps`)
+Serve HTTPS directly, without a reverse proxy. Renewed certificates (for example Let's Encrypt with [win-acme](https://www.win-acme.com/), exported as PFX) are picked up within 10 minutes, without a restart:
+```csharp
+WebApp.Address = IPAddress.Any;                       // default is localhost only
+WebApp.UseHttps(@"C:\certs\example.com.pfx", "pfx-password", 443);
+WebApp.Run(80, OnRequest);                            // HTTP on 80 and HTTPS on 443
 ```
 
 ---

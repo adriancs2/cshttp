@@ -67,7 +67,9 @@ namespace cshttp
 
         /// <summary>
         /// Maps "~/x", "/x" or "x" to a physical path under the application root.
-        /// Paths that escape the root, or physical paths, throw explicit exceptions (matching ASP.NET Server.MapPath).
+        /// Physical paths throw ArgumentException. HttpException (400) is thrown for control characters, for ".." segments
+        /// (even when the result would stay under the root, so "/js/../App_Data/x" cannot reach a private folder)
+        /// and for segments ending with a dot or space, which Windows silently strips.
         /// </summary>
         public static string MapPath(string virtualPath)
         {
@@ -78,6 +80,14 @@ namespace cshttp
             string v = virtualPath.Replace('\\', '/');
             if (v.StartsWith("~/", StringComparison.Ordinal)) v = v.Substring(2);
             else if (v.StartsWith("/", StringComparison.Ordinal)) v = v.Substring(1);
+            foreach (char c in v)
+                if (c < 0x20) throw new HttpException(400, "The path contains control characters.");
+            foreach (string s in v.Split('/'))
+            {
+                if (s == "..") throw new HttpException(400, "The path must not contain '..' segments.");
+                if (s.Length > 0 && s != "." && (s[s.Length - 1] == '.' || s[s.Length - 1] == ' '))
+                    throw new HttpException(400, "Path segments must not end with a dot or space.");
+            }
             string full = Path.GetFullPath(Path.Combine(rootNoSep, v.Replace('/', Path.DirectorySeparatorChar)));
             StringComparison cmp = Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             if (!string.Equals(full, rootNoSep, cmp) && !full.StartsWith(root, cmp))

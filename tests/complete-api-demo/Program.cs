@@ -25,16 +25,12 @@ namespace CompleteApiDemo
             string path = Request.Path.ToLower();
 
             // 1. Static file handler (/assets/, /uploads/, favicon)
-            if (path.StartsWith("/assets/") || path.StartsWith("/uploads/") || path == "/favicon.ico" || path == "/favicon.svg")
+            //    TryServe never serves anything outside the folder it is given.
+            if (StaticFiles.TryServe("/assets/", "assets")) return;
+            if (StaticFiles.TryServe("/uploads/", "uploads")) return;
+            if (path == "/favicon.ico" || path == "/favicon.svg")
             {
-                string virtualPath = path;
-                if (path == "/favicon.ico" || path == "/favicon.svg")
-                {
-                    virtualPath = "/assets/images/favicon.svg";
-                }
-
-                string filePath = WebApp.MapPath(virtualPath);
-                if (!Response.TransmitFile(filePath))
+                if (!Response.TransmitFile(WebApp.MapPath("~/assets/images/favicon.svg")))
                 {
                     Response.StatusCode = 404;
                 }

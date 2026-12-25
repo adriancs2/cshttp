@@ -590,6 +590,25 @@ namespace cshttp.Tests
                 A.Throws<HttpException>(() => WebApp.MapPath("~/../outside"));
                 A.Throws<HttpException>(() => WebApp.MapPath("/a/../../outside"));
                 A.Throws<ArgumentException>(() => WebApp.MapPath("C:\\Windows"));
+                A.Eq(Path.Combine(root, "a..b", ".well-known"), WebApp.MapPath("./a..b/.well-known"));
+                A.Eq(Path.Combine(root, "css", "site.css"), WebApp.MapPath("css\\site.css"));
+                foreach (string bad in new[] { "/js/../App_Data/config.json", "/js/..\\App_Data\\config.json", "~/a/..", "/a\0b", "/a\nb", "/a./b", "/a /b", "/js/.. /x" })
+                    A.Eq(400, A.Throws<HttpException>(() => WebApp.MapPath(bad), bad).GetHttpCode(), bad);
+            });
+
+            t.Add("response: SetHeader replaces Content-Type and Location", () =>
+            {
+                MemorySink sink;
+                var res = MakeResponse(out sink);
+                res.RedirectLocation = "/old";
+                res.SetHeader("content-type", "application/json");
+                res.SetHeader("Location", "/new");
+                res.Write("{}");
+                res.Complete();
+                A.Contains(sink.HeadText, "Content-Type: application/json; charset=utf-8\r\n");
+                A.Contains(sink.HeadText, "Location: /new\r\n");
+                A.NotContains(sink.HeadText, "text/html");
+                A.NotContains(sink.HeadText, "/old");
             });
 
             t.Add("hosting: background work completes and shutdown waits", () =>

@@ -188,6 +188,9 @@ namespace cshttp
         {
             EnsureHeadersNotSent("Server cannot set header after HTTP headers have been sent.");
             HttpResponseWriter.ValidateHeader(name, value);
+            // These two have their own fields; storing them in _headers as well would send them twice.
+            if (string.Equals(name, "Content-Type", StringComparison.OrdinalIgnoreCase)) { _contentType = value; _contentTypeExplicit = true; return; }
+            if (string.Equals(name, "Location", StringComparison.OrdinalIgnoreCase)) { _redirectLocation = value; return; }
             _headers.Set(name, value);
         }
 
@@ -289,7 +292,12 @@ namespace cshttp
         /// <summary>
         /// Transmits a file to the browser with automatic MIME type detection, browser caching (ETag, Last-Modified, 304),
         /// and single byte-range support (206/416) when serving static files.
-        /// Returns true if the file exists and was handled; returns false if the file does not exist or its type is not allowed.
+        /// Returns true if the file exists and was handled; returns false if the file does not exist, is hidden, or its type is unknown.
+        ///
+        /// Setting ContentType first allows any file type and keeps the current CacheControl ("private" unless changed).
+        /// The file is sent whole, without validators or ranges, when output was already written, the status is not 200,
+        /// the request is not GET/HEAD, or the application set its own ETag, Last-Modified, Accept-Ranges, Content-Range
+        /// or Content-Length header.
         /// </summary>
         public bool TransmitFile(string filename)
         {
@@ -308,42 +316,46 @@ namespace cshttp
             if (!fi.Exists) return false;
             if ((fi.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0) return false;
 
-            // If the caller already set ContentType explicitly (or already buffered body data like "[234]"),
-            // stream the raw file directly without overriding static-file headers.
-            if (_contentTypeExplicit || _segments.Count > 0 || _headersSent)
+            // Already buffered (like "[234]") or sent output: append the raw file.
+            if (_segments.Count > 0 || _headersSent)
             {
                 TransmitRawFile(fi, 0, fi.Length);
                 return true;
             }
 
-            string contentType = MimeTypes.Get(fi.Extension);
+            bool isExplicit = _contentTypeExplicit;
+            string contentType = isExplicit ? _contentType : MimeTypes.Get(fi.Extension);
             if (contentType == null) return false;
 
             HttpContext ctx = HttpContext.Current;
             HttpRequest req = ctx != null ? ctx.Request : null;
+            bool isRead = req == null || req.HttpMethod == "GET" || req.HttpMethod == "HEAD";
 
-            if (req != null)
+            if (!isRead && !isExplicit)
             {
-                string method = req.HttpMethod;
-                if (method != "GET" && method != "HEAD")
-                {
-                    StatusCode = 405;
-                    AppendHeader("Allow", "GET, HEAD");
-                    ContentType = "text/plain";
-                    Write("Method Not Allowed");
-                    return true;
-                }
+                StatusCode = 405;
+                AppendHeader("Allow", "GET, HEAD");
+                ContentType = "text/plain";
+                Write("Method Not Allowed");
+                return true;
             }
 
             long length = fi.Length;
             DateTime lastModified = new DateTime(fi.LastWriteTimeUtc.Ticks - (fi.LastWriteTimeUtc.Ticks % TimeSpan.TicksPerSecond), DateTimeKind.Utc);
             string etag = "\"" + fi.LastWriteTimeUtc.Ticks.ToString("x", System.Globalization.CultureInfo.InvariantCulture) + "-" + length.ToString("x", System.Globalization.CultureInfo.InvariantCulture) + "\"";
 
-            _contentType = contentType;
-            if (req != null && req.QueryString["v"] != null)
-                _cacheControl = "public, max-age=31536000, immutable";
-            else
-                _cacheControl = "public, max-age=3600";
+            if (!isExplicit)
+            {
+                _contentType = contentType;
+                if (_statusCode == 200)
+                    _cacheControl = req != null && req.QueryString["v"] != null ? "public, max-age=31536000, immutable" : "public, max-age=3600";
+            }
+
+            if (!isRead || _statusCode != 200 || HasOwnFileHeaders())
+            {
+                TransmitRawFile(fi, 0, length);
+                return true;
+            }
 
             AppendHeader("Accept-Ranges", "bytes");
             AppendHeader("ETag", etag);
@@ -393,6 +405,13 @@ namespace cshttp
             if (offset + length > fi.Length) throw new ArgumentOutOfRangeException("length");
             if (!CanWrite) return;
             TransmitRawFile(fi, offset, length);
+        }
+
+        /// <summary>True when the application handles validators, ranges or the length of the file itself.</summary>
+        bool HasOwnFileHeaders()
+        {
+            return _headers.Contains("ETag") || _headers.Contains("Last-Modified") || _headers.Contains("Accept-Ranges")
+                || _headers.Contains("Content-Range") || _headers.Contains("Content-Length");
         }
 
         void TransmitRawFile(FileInfo fi, long offset, long length)

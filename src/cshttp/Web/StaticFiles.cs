@@ -186,7 +186,7 @@ namespace cshttp
                 }
             }
 
-            res.TransmitFile(full);
+            res.TransmitFile(full, 0, length); // headers and conditions were handled above
             return true;
         }
 
